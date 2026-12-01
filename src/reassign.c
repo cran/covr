@@ -155,16 +155,14 @@ SEXP covr_address(SEXP x) {
 }
 
 // Whether `name` in `env` is a promise that has not been evaluated yet, checked
-// without forcing it.
+// without forcing it, or NULL if that can't be told: before R 4.6 there is no
+// API to inspect a binding, and `is_unforced_promise()` falls back to R code.
 SEXP covr_is_unforced_promise(SEXP env, SEXP name) {
-  SEXP sym = installChar(STRING_ELT(name, 0));
 #if R_VERSION >= R_Version(4, 6, 0)
-  // findVarInFrame3() and PRVALUE() are no longer in the API in R 4.6
+  SEXP sym = installChar(STRING_ELT(name, 0));
   return ScalarLogical(R_GetBindingType(sym, env) == R_BindingTypeDelayed);
 #else
-  SEXP value = findVarInFrame3(env, sym, FALSE);
-  return ScalarLogical(TYPEOF(value) == PROMSXP &&
-                       PRVALUE(value) == R_UnboundValue);
+  return R_NilValue;
 #endif
 }
 
@@ -205,9 +203,11 @@ extern SEXP covr_weakref_key(SEXP);
 extern SEXP covr_has_closure(SEXP);
 extern SEXP covr_counter_add(SEXP);
 extern SEXP covr_count(SEXP);
-extern SEXP covr_counter_take(void);
-extern SEXP covr_counter_reset(void);
+extern SEXP covr_count_auto(SEXP);
+extern SEXP covr_counter_take(SEXP);
+extern SEXP covr_counter_reset(SEXP);
 extern SEXP covr_write_llvm_profile(SEXP);
+extern SEXP covr_gcov_dump(void);
 
 static const R_CallMethodDef CallEntries[] = {
     {"covr_duplicate_", (DL_FUNC)&covr_duplicate_, 1},
@@ -219,9 +219,11 @@ static const R_CallMethodDef CallEntries[] = {
     {"covr_has_closure", (DL_FUNC)&covr_has_closure, 1},
     {"covr_counter_add", (DL_FUNC)&covr_counter_add, 1},
     {"covr_count", (DL_FUNC)&covr_count, 1},
-    {"covr_counter_take", (DL_FUNC)&covr_counter_take, 0},
-    {"covr_counter_reset", (DL_FUNC)&covr_counter_reset, 0},
+    {"covr_count_auto", (DL_FUNC)&covr_count_auto, 1},
+    {"covr_counter_take", (DL_FUNC)&covr_counter_take, 1},
+    {"covr_counter_reset", (DL_FUNC)&covr_counter_reset, 1},
     {"covr_write_llvm_profile", (DL_FUNC)&covr_write_llvm_profile, 1},
+    {"covr_gcov_dump", (DL_FUNC)&covr_gcov_dump, 0},
     {NULL, NULL, 0}};
 
 void R_init_covr(DllInfo *dll) {

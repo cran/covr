@@ -51,6 +51,19 @@ rust_coverage_setup <- function(path, dir) {
     return(NULL)
   }
 
+  # The runtime expands `%p`, `%m` and the like in `LLVM_PROFILE_FILE`, and
+  # drops other `%` specifiers, with no way to escape a literal `%`. It would
+  # write the counts somewhere else, and they would be lost.
+  if (grepl("%", dir, fixed = TRUE)) {
+    covr_warn(c(
+      "Can't measure the coverage of Rust code.",
+      x = "The path {.path {dir}} contains {.code %}, which LLVM's profiler
+      runtime can't write counts to.",
+      i = "Use an {.arg install_path} or {.envvar TMPDIR} without {.code %}."
+    ))
+    return(NULL)
+  }
+
   # Packages run cargo in `src/`, so a `rust-toolchain.toml` there or above
   # selects the toolchain that builds the code.
   toolchain <- rust_toolchain(file.path(path, "src"))
@@ -88,7 +101,7 @@ rust_coverage_setup <- function(path, dir) {
   # The runtime that writes the counts isn't included in the static library.
   # On Linux the instrumented code doesn't refer to it either, so the linker
   # needs to be told to include it.
-  libs <- shQuote(toolchain$profiler_runtime)
+  libs <- shell_quote_make(toolchain$profiler_runtime)
   if (identical(Sys.info()[["sysname"]], "Linux")) {
     libs <- c("-Wl,-u,__llvm_profile_runtime", libs)
   }
@@ -101,6 +114,7 @@ rust_coverage_setup <- function(path, dir) {
 
   list(
     sysroot = toolchain$sysroot,
+    llvm_version = toolchain$llvm_version %||% NA_character_,
     llvm_cov = llvm_cov,
     llvm_profdata = llvm_profdata,
     libs = paste(libs, collapse = " "),
@@ -115,6 +129,13 @@ rust_coverage_setup <- function(path, dir) {
     profiles = profiles,
     env = c(LLVM_PROFILE_FILE = file.path(profiles, "%p-%m.profraw"))
   )
+}
+
+# Quote a path for the shell that runs the linker, in a `PKG_LIBS` flag of a
+# Makevars, which make reads first: `$` starts a variable and `#` a comment.
+shell_quote_make <- function(path) {
+  path <- gsub("$", "$$", shQuote(path), fixed = TRUE)
+  gsub("#", "\\#", path, fixed = TRUE)
 }
 
 # Write a script in `dir` that cargo runs instead of rustc for the crates of
@@ -162,7 +183,11 @@ rust_coverage_wrapper <- function(dir, sysroot) {
 # pkgload::load_all(), where cargo only compiles the crates that changed, so
 # the crate compiled last tells how they were built.
 rust_check_build <- function(rust) {
-  unlink(file.path(rust$build_dir, "build_profiles"), recursive = TRUE)
+  unlink(
+    file.path(rust$build_dir, "build_profiles"),
+    recursive = TRUE,
+    expand = FALSE
+  )
   log <- file.path(rust$build_dir, "rustc.log")
   compiled <- if (file.exists(log)) readLines(log) else character()
   last <- c("", compiled)[[length(compiled) + 1]]
@@ -195,6 +220,55 @@ add_rust_flags <- function(flags, rust) {
   )
 }
 
+# The R processes that run the code write the counts of all the packages'
+# Rust code to the profiles directory of the first of the `rust` setups (from
+# `rust_coverage_setup()`, by package), as a process can load several of them.
+# Each package's coverage is read from all of the counts. `llvm-profdata` can
+# only merge the counts of code built with the same LLVM, so packages whose
+# toolchain has another version (e.g. pinned by a `rust-toolchain.toml`) are
+# built without coverage, with a warning.
+share_rust_profiles <- function(rust) {
+  rust <- compact(rust)
+  if (length(rust) > 1L) {
+    # A version that can't be read can't be known to be the same
+    version <- rust[[1]]$llvm_version
+    other <- !vlapply(rust, function(x) isTRUE(x$llvm_version == version))
+    other[[1]] <- FALSE
+    if (any(other)) {
+      first <- names(rust)[[1]]
+      version <- if (is.na(version)) "an unknown version" else version
+      covr_warn(c(
+        "Can't measure the coverage of the Rust code of {.pkg {names(rust)[other]}}.",
+        x = "It may be built with another LLVM version than the Rust code of {.pkg {first}} (LLVM {version}).",
+        i = "Measure the coverage of each of these packages on its own."
+      ))
+      rust <- rust[!other]
+    }
+    for (name in names(rust)[-1]) {
+      rust[[name]]$profiles <- rust[[1]]$profiles
+      rust[[name]]$env <- rust[[1]]$env
+    }
+  }
+  rust
+}
+
+# The environment of an R process that loads a package that imports a package
+# built with the `rust` setups, but doesn't run its code, e.g. when installing
+# it. The Rust code writes its counts when the process exits, which would be to
+# `default.profraw` in the working directory, so they go to a file in the
+# temporary directory instead. `NULL` without Rust packages.
+rust_discard_profile <- function(rust) {
+  if (length(rust)) {
+    c(LLVM_PROFILE_FILE = temp_file("covr_discard_", fileext = ".profraw"))
+  }
+}
+
+# The environment of the R processes that run the code, for the `rust`
+# setups.
+rust_env <- function(rust) {
+  if (length(rust)) rust[[1]]$env
+}
+
 # The counts of Rust code are written when the process exits, or when its DLL
 # is unloaded, which doesn't happen on macOS, as Rust's thread-local variables
 # keep the DLL loaded, nor on Linux once the code used thread-local variables
@@ -224,7 +298,7 @@ add_llvm_profile_writer <- function(rust) {
     system_output(r_binary(), c("CMD", "COMPILE", source), quiet = TRUE)
   }
   # Before the profiler runtime, which defines the functions it calls
-  rust$libs <- paste(shQuote(object), rust$libs)
+  rust$libs <- paste(shell_quote_make(object), rust$libs)
   rust
 }
 
@@ -378,7 +452,9 @@ run_llvm_cov <- function(rust, path, objects, quiet = TRUE) {
   }
 
   inputs <- file.path(rust$profiles, "inputs.txt")
-  writeLines(profiles, inputs)
+  # Lines are `weight,path`, with the weight optional, so a path with a comma
+  # needs one.
+  writeLines(paste0("1,", profiles), inputs)
   profdata <- file.path(rust$profiles, "coverage.profdata")
   merged <- llvm_tool_run(
     rust$llvm_profdata,

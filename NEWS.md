@@ -1,4 +1,159 @@
-# covr 4.0.0
+# covr 4.1.0
+
+covr can now measure the coverage of several packages together (e.g. the
+packages of a monorepo), of installed packages whose code is run by something
+other than covr (e.g. a build system), and of base R itself. This release also
+fixes the test failure and the NOTE in CRAN's checks of covr 4.0.0.
+
+## Breaking changes
+
+* The environment variable that overrides where instrumented packages save
+  their trace files is now `COVR_TRACE_DIR`; `COVERAGE_DIR` is no longer read,
+  as it collides with the variable Bazel sets for `bazel coverage`
+  (@MichaelChirico, #790).
+
+* Conditionals nested in subsets and extractions, e.g. `x[if (i) 1 else 2]` or
+  `(if (i) a else b)$c`, now get their own counters.
+
+## New features
+
+* `package_coverage()` measures several packages together when `path` has
+  several paths, e.g. the packages of a monorepo. They are installed and
+  instrumented in the same library, the tests of each are run, and file names
+  are relative to the directory that contains them, e.g. `pkgA/R/utils.R`
+  (#783).
+
+* New `instrument_packages()`, `uninstrument_packages()`,
+  `local_instrumented_packages()` and `trace_coverage()` measure the coverage
+  of installed packages whose code is run by something other than covr, e.g.
+  a test runner or build system. Every R process that loads an instrumented
+  package saves its counts in `COVR_TRACE_DIR` (or `trace_dir`), and
+  `trace_coverage()` reads them into one coverage object for all the
+  packages, including those that no process loaded. Packages can be
+  instrumented once with `trace_dir = NULL` and measured whenever
+  `COVR_TRACE_DIR` is set, the traces of several directories (e.g. CI shards)
+  can be read together, and `paths` maps the files to their source (#783).
+
+* New `instrument_base_r()`, `uninstrument_base_r()`, `base_r_code_coverage()`
+  and `base_r_compiled_coverage()` measure the coverage of base R itself, both
+  its R code and its C and Fortran code, e.g. while running `make check` on a
+  build of R from source (#782). `base_r_exclusions()` lists the functions
+  that are not instrumented by default, as R's own checks inspect their code.
+
+## Bug fixes and minor improvements
+
+* Code that pipes into a `_` placeholder no longer stops a package from being
+  instrumented on R >= 4.3 when the pipe has a conditional in it, e.g.
+  `lapply(x, function(i) if (i) 1 else 2) |> _[[1]]`, which left the whole
+  package with zero coverage. `switch()` branches are no longer attributed to
+  the wrong lines when the pipe uses a named placeholder, e.g.
+  `x |> switch(EXPR = _, a = 1, b = 2)` (@chenyangsu, #795).
+
+* `instrument_base_r()` byte-compiles the S4, R6 and other methods it
+  instruments, and no longer leaves state that made the next
+  `file_coverage()` or `code_coverage()` in the session warn that coverage was
+  already being measured (#783).
+
+* `package_coverage()` counts the code of a package that is unloaded and
+  loaded again correctly: the counts from before it was loaded again were
+  lost, and those from after were counted twice or more (#783).
+
+* A relative `COVR_TRACE_DIR` is relative to the working directory when the
+  instrumented package loads, so its trace isn't lost if the process changes
+  directory before it exits (#783).
+
+* `with_coverage()`, `file_coverage()`, `function_coverage()` and the functions
+  that call them now warn (with class `covr_nested_coverage`) when one is
+  called inside another, as the enclosing call's coverage is incomplete.
+
+* `with_coverage()`, `file_coverage()` and the functions that use them no
+  longer keep the traced environment and copies of its functions in memory
+  after they return (@MichaelChirico, #789).
+
+* `lcov()` writes the `FN` record of each function on its first line that has
+  a `DA` record, so `genhtml` from lcov >= 2.1 no longer fails with "unexpected
+  category UNK" when a function's first expression is on a line without one,
+  e.g. a doc string (#791).
+
+* `package_coverage()` now works when the package's tests measure the coverage
+  of a package that imports it, e.g. with `package_coverage()`. It failed with
+  "Can't read coverage trace file", as an R process that loaded both
+  instrumented packages saved the counts of the last one for both of them.
+  Each instrumented package loaded in a process now has its own counts, so the
+  counts of the package from the processes of the inner run are kept too.
+  Likewise, `file_coverage()`, `code_coverage()`, `function_coverage()`,
+  `with_coverage()` and `environment_coverage()` no longer reset the coverage
+  of a package whose tests call them (#786).
+
+* covr no longer calls the non-API C entry points `PRVALUE` and
+  `Rf_findVarInFrame3` on R < 4.6, which `R CMD check` reported. R < 4.6 has
+  no API to tell an unevaluated promise from an evaluated one, so on those
+  versions an instrumented package reads all of its lazy-loaded objects when it
+  is loaded, and with `covr.full_traversal = TRUE`, functions only reachable
+  through evaluated promises, e.g. arguments of function factories, aren't
+  traced.
+
+* `package_coverage()` no longer fails when pkgbuild, which is only suggested,
+  isn't installed (#780).
+
+* Instrumented functions with a braceless `if` branch before an `else`, e.g.
+  `x <- if (cond) a else b`, now give the same results when they are deparsed
+  and parsed again. Previously the `else` attached to covr's counter (#776).
+
+* `package_coverage()` is no longer very slow for packages whose namespace has
+  functions with source references to another package, e.g. the `clone()`
+  method of R6 classes when R6 was installed with `--with-keep.source`, or
+  functions created by `memoise::memoise()`. covr reparsed the whole package
+  for each conditional in such packages (#768).
+
+* `package_coverage()` now works when `install_path` (which defaults to a
+  directory in `tempdir()`) contains a space. The vignettes and `code` are now
+  run with `R --file=` rather than `R CMD BATCH`, which can't run a script with
+  a space in its path (#770).
+
+* `package_coverage()` now works with more characters in the paths of the
+  package, `install_path` and `tempdir()` (#774):
+  * Quotes and backslashes, e.g. a `tempdir()` under a user named `O'Brien`,
+    in the code it writes to run the vignettes and to load the package.
+  * `%`, e.g. `%PATH%`, on Windows, where `R.exe` expanded environment
+    variables in its arguments. R code is now run with `Rterm.exe`, and `%` is
+    escaped for `R CMD INSTALL`.
+  * `=` on Windows and `*`, `?` and `[` on Unix in the path of the scripts run
+    for the vignettes and `code`, now run with `--file=` rather than `-f`.
+  * `'`, `"` and `%` in `install_path` when running examples, which R removed
+    or expanded in `R_LIBS_USER`.
+  * A relative `install_path` on Unix, for which the tests silently didn't
+    run.
+
+* `package_coverage()` now errors clearly when `install_path` contains a
+  character R can't have in the path of a library (`[`, the path separator, or
+  `\` on Unix), and on Unix when the path of the package or its R files
+  contains `"` or `\`, for which `R CMD INSTALL` records wrong file names,
+  rather than failing later or reporting no coverage (#774).
+
+* covr no longer deletes files or directories whose names match the paths it
+  cleans up as a glob, e.g. a `lib1` next to an `install_path` of `lib[1]`, and
+  now cleans up those paths themselves (#774).
+
+* `report()` and `file_report()` no longer run shell commands contained in the
+  path of the report when opening it with `browseURL()` on Unix (#774).
+
+* `lcov()` now writes non-ASCII file names in UTF-8, and `to_cobertura()` no
+  longer fails for them, when the native encoding isn't UTF-8, e.g. with R 4.1
+  on Windows (#774).
+
+* Rust coverage now works when the paths of the profiles contain a comma, or
+  the paths of the libraries it links contain `$` or `#`, and warns rather
+  than silently losing the coverage when the profiles' directory contains `%`
+  (#774).
+
+* With `covr.record_tests = TRUE`, tests run from a directory inside the first
+  library, such as `<pkg>.Rcheck/tests` when `R CMD check` is run with
+  `_R_CHECK_SUGGESTS_ONLY_=false`, are now recorded separately rather than all
+  as the call that started coverage. On Windows, the calls recorded for tests
+  now start at the test rather than at the top of the call stack, as on other
+  platforms.
+
 
 This is a major release. It changes how coverage is counted in several places,
 which can lower the coverage covr reports for the same tests; see "Changes to

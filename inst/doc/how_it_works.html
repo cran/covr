@@ -12,7 +12,7 @@
 
 <meta name="author" content="Jim Hester" />
 
-<meta name="date" content="2026-11-15" />
+<meta name="date" content="2026-11-30" />
 
 <title>How does covr work anyway?</title>
 
@@ -340,7 +340,7 @@ code > span.er { color: #a61717; background-color: #e3d2d2; }
 
 <h1 class="title toc-ignore">How does covr work anyway?</h1>
 <h4 class="author">Jim Hester</h4>
-<h4 class="date">2026-11-15</h4>
+<h4 class="date">2026-11-30</h4>
 
 
 
@@ -584,6 +584,39 @@ Each process therefore also leaves a marker file when it loads the
 package, which it removes once its coverage is saved;
 <strong>covr</strong> warns about any markers left over.</p>
 </div>
+<div id="several-packages" class="section level2">
+<h2>Several packages</h2>
+<p>A process can load more than one instrumented package, e.g. a package
+and one that imports it. Each package keeps its own counters, whose keys
+start with the package’s name, so files with the same name in different
+packages don’t collide, and each saves its own trace.
+<code>package_coverage()</code> uses this to measure several packages at
+once, e.g. those of a monorepo:
+<code>package_coverage(c(&quot;pkgA&quot;, &quot;pkgB&quot;))</code> installs and
+instruments all of them in the same library, runs the tests of each, and
+gives the file names relative to the directory that contains them,
+e.g. <code>pkgA/R/utils.R</code>.</p>
+<p>The same steps are available on their own, for code that is run by
+something other than <strong>covr</strong>, e.g. a test runner or build
+system:</p>
+<div class="sourceCode" id="cb9"><pre class="sourceCode r"><code class="sourceCode r"><span id="cb9-1"><a href="#cb9-1" tabindex="-1"></a><span class="co"># With pkgA and pkgB installed in `lib` with `R CMD INSTALL --with-keep.source`</span></span>
+<span id="cb9-2"><a href="#cb9-2" tabindex="-1"></a><span class="fu">instrument_packages</span>(<span class="fu">c</span>(<span class="st">&quot;pkgA&quot;</span>, <span class="st">&quot;pkgB&quot;</span>), <span class="at">lib =</span> <span class="st">&quot;lib&quot;</span>, <span class="at">trace_dir =</span> <span class="st">&quot;traces&quot;</span>)</span>
+<span id="cb9-3"><a href="#cb9-3" tabindex="-1"></a></span>
+<span id="cb9-4"><a href="#cb9-4" tabindex="-1"></a><span class="co"># Run anything that loads the packages from `lib`. Processes save their counts</span></span>
+<span id="cb9-5"><a href="#cb9-5" tabindex="-1"></a><span class="co"># in the directory in `COVR_TRACE_DIR`, or in `trace_dir` if it isn&#39;t set.</span></span>
+<span id="cb9-6"><a href="#cb9-6" tabindex="-1"></a></span>
+<span id="cb9-7"><a href="#cb9-7" tabindex="-1"></a>cov <span class="ot">&lt;-</span> <span class="fu">trace_coverage</span>(<span class="st">&quot;traces&quot;</span>)</span>
+<span id="cb9-8"><a href="#cb9-8" tabindex="-1"></a><span class="fu">lcov</span>(cov, <span class="st">&quot;lcov.info&quot;</span>)</span>
+<span id="cb9-9"><a href="#cb9-9" tabindex="-1"></a><span class="fu">uninstrument_packages</span>(<span class="fu">c</span>(<span class="st">&quot;pkgA&quot;</span>, <span class="st">&quot;pkgB&quot;</span>), <span class="at">lib =</span> <span class="st">&quot;lib&quot;</span>)</span></code></pre></div>
+<p><code>local_instrumented_packages()</code> instruments packages until
+the function that calls it returns. A trace directory holds everything
+<code>trace_coverage()</code> needs, so it can be read after the
+packages are restored, or in another job, and several of them can be
+read together, e.g. one for each shard of a CI run. With
+<code>trace_dir = NULL</code>, packages only save their counts when
+<code>COVR_TRACE_DIR</code> is set, so a build can instrument them once
+and measure their coverage when it runs their tests.</p>
+</div>
 <div id="packages-loaded-with-load_all" class="section level2">
 <h2>Packages loaded with <code>load_all()</code></h2>
 <p><code>package_coverage()</code> isn’t the only way to measure
@@ -641,14 +674,14 @@ colon-delimited information from the source references (the file, line
 and columns the traced call is from). The value is the number of times
 that given expression was called and the source ref of the original
 call.</p>
-<div class="sourceCode" id="cb9"><pre class="sourceCode r"><code class="sourceCode r"><span id="cb9-1"><a href="#cb9-1" tabindex="-1"></a><span class="co"># an object to analyze</span></span>
-<span id="cb9-2"><a href="#cb9-2" tabindex="-1"></a>f1 <span class="ot">&lt;-</span> <span class="cf">function</span>(x) { x <span class="sc">+</span> <span class="dv">1</span> }</span>
-<span id="cb9-3"><a href="#cb9-3" tabindex="-1"></a><span class="co"># get results with no unit tests</span></span>
-<span id="cb9-4"><a href="#cb9-4" tabindex="-1"></a>c1 <span class="ot">&lt;-</span> <span class="fu">function_coverage</span>(<span class="at">fun =</span> f1, <span class="at">code =</span> <span class="cn">NULL</span>)</span>
-<span id="cb9-5"><a href="#cb9-5" tabindex="-1"></a>c1</span></code></pre></div>
-<div class="sourceCode" id="cb10"><pre class="sourceCode r"><code class="sourceCode r"><span id="cb10-1"><a href="#cb10-1" tabindex="-1"></a><span class="co"># get results with unit tests</span></span>
-<span id="cb10-2"><a href="#cb10-2" tabindex="-1"></a>c2 <span class="ot">&lt;-</span> <span class="fu">function_coverage</span>(<span class="at">fun =</span> f1, <span class="at">code =</span> <span class="fu">f1</span>(<span class="at">x =</span> <span class="dv">1</span>) <span class="sc">==</span> <span class="dv">2</span>)</span>
-<span id="cb10-3"><a href="#cb10-3" tabindex="-1"></a>c2</span></code></pre></div>
+<div class="sourceCode" id="cb10"><pre class="sourceCode r"><code class="sourceCode r"><span id="cb10-1"><a href="#cb10-1" tabindex="-1"></a><span class="co"># an object to analyze</span></span>
+<span id="cb10-2"><a href="#cb10-2" tabindex="-1"></a>f1 <span class="ot">&lt;-</span> <span class="cf">function</span>(x) { x <span class="sc">+</span> <span class="dv">1</span> }</span>
+<span id="cb10-3"><a href="#cb10-3" tabindex="-1"></a><span class="co"># get results with no unit tests</span></span>
+<span id="cb10-4"><a href="#cb10-4" tabindex="-1"></a>c1 <span class="ot">&lt;-</span> <span class="fu">function_coverage</span>(<span class="at">fun =</span> f1, <span class="at">code =</span> <span class="cn">NULL</span>)</span>
+<span id="cb10-5"><a href="#cb10-5" tabindex="-1"></a>c1</span>
+<span id="cb10-6"><a href="#cb10-6" tabindex="-1"></a><span class="co"># get results with unit tests</span></span>
+<span id="cb10-7"><a href="#cb10-7" tabindex="-1"></a>c2 <span class="ot">&lt;-</span> <span class="fu">function_coverage</span>(<span class="at">fun =</span> f1, <span class="at">code =</span> <span class="fu">f1</span>(<span class="at">x =</span> <span class="dv">1</span>) <span class="sc">==</span> <span class="dv">2</span>)</span>
+<span id="cb10-8"><a href="#cb10-8" tabindex="-1"></a>c2</span></code></pre></div>
 <p>An <code>as.data.frame</code> method is available to make subsetting
 by various features easy to do.</p>
 <p>While <strong>covr</strong> tracks coverage by expression, typically

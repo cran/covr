@@ -136,9 +136,7 @@ test_that("bad trace files can be skipped with the covr_continue restart", {
 })
 
 test_that("traces of processes that restored saved counters are merged with them", {
-  clear_counters()
-  withr::defer(clear_counters())
-  withr::defer(the$traced_env <- NULL)
+  local_clean_traces()
   src <- srcfilecopy("a.R", c("x", "y"))
   counters <- new.env()
   counters[["a.R:1"]] <- list(
@@ -161,13 +159,13 @@ test_that("traces of processes that restored saved counters are merged with them
   key_b <- new_counter(srcref(b, c(1, 1, 1, 1)), "g")
   .Call(covr_count, "a.R:1")
   .Call(covr_count, key_b)
-  save_trace(dir)
+  save_trace(dir, "")
   zero_counters()
   .Call(covr_count, "a.R:1")
   .Call(covr_count, "a.R:1")
-  save_trace(dir)
+  save_trace(dir, "")
 
-  merged <- merge_coverage(list.files(dir, full.names = TRUE))
+  merged <- merge_traces(dir)
   values <- vapply(merged, function(x) x$value, numeric(1))
   expect_equal(
     values[sort(names(values), method = "radix")],
@@ -181,9 +179,7 @@ test_that("traces of processes that restored saved counters are merged with them
 })
 
 test_that("saved counters are merged if no process counted any of them", {
-  clear_counters()
-  withr::defer(clear_counters())
-  withr::defer(the$traced_env <- NULL)
+  local_clean_traces()
   src <- srcfilecopy("a.R", "x")
   counters <- new.env()
   counters[["a.R:1"]] <- list(
@@ -195,22 +191,35 @@ test_that("saved counters are merged if no process counted any of them", {
   saveRDS(portable_srcfiles(counters), file)
   restore_counters(new.env(), file)
 
-  merged <- merge_coverage(save_trace(withr::local_tempdir()))
+  merged <- merge_coverage(save_trace(withr::local_tempdir(), ""))
   expect_named(merged, "a.R:1")
   expect_equal(merged[["a.R:1"]]$value, 0)
 })
 
 test_that("merge_coverage reports a missing file of saved counters", {
-  clear_counters()
-  withr::defer(clear_counters())
-  withr::defer(the$traced_env <- NULL)
+  local_clean_traces()
   counters <- new.env()
   counters[["a.R:1"]] <- list(value = 0, functions = "f")
   file <- withr::local_tempfile()
   saveRDS(counters, file)
   restore_counters(new.env(), file)
-  trace <- save_trace(withr::local_tempdir())
-  unlink(file)
+  trace <- save_trace(withr::local_tempdir(), "")
+  # The counters and the copy of them in the directory of the trace
+  unlink(c(
+    file,
+    list.files(dirname(trace), "^covr_counters_", full.names = TRUE)
+  ))
 
   expect_error(merge_coverage(trace), "incomplete", class = "covr_error")
+})
+
+test_that("warn_unsaved_traces() counts each process once", {
+  dir <- withr::local_tempdir()
+  # The markers of two packages loaded by one process, and of another process
+  markers <- c("covr_pending_1_a_x", "covr_pending_1_b_x", "covr_pending_2_x")
+  file.create(file.path(dir, markers))
+
+  expect_snapshot(
+    warn_unsaved_traces(dir, "loaded a package", "Let them exit.")
+  )
 })

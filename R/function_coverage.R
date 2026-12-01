@@ -28,7 +28,8 @@ function_coverage <- function(
     )
   }
 
-  clear_counters()
+  local_anonymous_scope()
+  clear_counters(anonymous_scope)
 
   replacement <- if (!is.null(env)) {
     replacement(fun, env)
@@ -36,12 +37,7 @@ function_coverage <- function(
     replacement(fun)
   }
 
-  on.exit({
-    reset(replacement)
-    clear_counters()
-  })
-
-  replace(replacement)
+  trace_replacement(replacement, anonymous_scope)
 
   collect_coverage(eval(code, enc))
 }

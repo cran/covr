@@ -101,6 +101,43 @@ test_that("package_coverage runs additional test code", {
   expect_gt(percent_coverage(cov), 0.00)
 })
 
+test_that("package_coverage works with a space in install_path (#770)", {
+  install_path <- file.path(withr::local_tempdir(), "with space")
+
+  cov <- package_coverage(
+    "TestS4",
+    type = c("tests", "vignettes"),
+    combine_types = FALSE,
+    install_path = install_path
+  )
+  expect_equal(names(cov), c("tests", "vignettes"))
+  expect_gt(percent_coverage(cov$tests), 0)
+
+  cov <- package_coverage(
+    "TestS4",
+    type = "none",
+    code = "a(1)",
+    install_path = install_path
+  )
+  expect_gt(percent_coverage(cov), 0)
+})
+
+test_that("run_r keeps stdout and stderr in order", {
+  dir <- withr::local_tempdir()
+  infile <- file.path(dir, "x.R")
+  outfile <- file.path(dir, "x.Rout")
+  writeLines(
+    "for (i in 1:100) { cat('out', i, '\\n'); message('err ', i) }",
+    infile
+  )
+
+  expect_equal(run_r(infile, outfile), 0L)
+  expect_equal(
+    trimws(grep("^(out|err)", readLines(outfile), value = TRUE)),
+    paste(c("out", "err"), rep(1:100, each = 2))
+  )
+})
+
 test_that("package_coverage can show the output of code while it runs", {
   out <- capture_streams(
     cov <- package_coverage(
@@ -249,10 +286,129 @@ test_that("add_hooks() errors if the loader script doesn't read the package", {
   )
 })
 
+test_that("add_hooks() quotes library paths containing quotes (#774)", {
+  name <- if (is_windows()) "O'Brien" else "O'Brien \"lib\" \\"
+  lib <- file.path(withr::local_tempdir(), name)
+  dir.create(file.path(lib, "pkg", "R"), recursive = TRUE)
+  load_script <- file.path(lib, "pkg", "R", "pkg")
+  writeLines(c("local({", "})"), load_script)
+  withr::local_envvar(COVR_TRACE_DIR = NA)
+
+  add_hooks("pkg", lib, fix_mcexit = TRUE)
+
+  lines <- readLines(load_script)
+  expect_no_error(parse(text = lines))
+  hook <- parse(text = grep("register_trace", lines, value = TRUE))[[1]]
+  expect_equal(eval(hook[[3]][[2]][[3]][[3]]), lib)
+  trace <- parse(text = grep("trace_environment", lines, value = TRUE))[[1]]
+  expect_equal(trace[[3]][[2]][[3]][["scope"]], "pkg")
+})
+
+test_that("add_hooks() saves traces to COVR_TRACE_DIR, not COVERAGE_DIR", {
+  lib <- withr::local_tempdir()
+  dir.create(file.path(lib, "pkg", "R"), recursive = TRUE)
+  load_script <- file.path(lib, "pkg", "R", "pkg")
+  writeLines(c("local({", "})"), load_script)
+  add_hooks("pkg", lib)
+
+  lines <- readLines(load_script)
+  hook <- parse(text = grep("register_trace", lines, value = TRUE))[[1]]
+  hook_expr <- hook[[3]][[2]][[3]][[3]]
+
+  trace <- normalize_path(withr::local_tempdir())
+  withr::with_envvar(c(COVR_TRACE_DIR = trace, COVERAGE_DIR = "/cov"), {
+    expect_equal(eval(hook_expr), trace)
+  })
+  withr::with_envvar(c(COVR_TRACE_DIR = NA, COVERAGE_DIR = "/cov"), {
+    expect_equal(eval(hook_expr), lib)
+  })
+})
+
 test_that("run_vignettes reports failures to build the vignettes", {
   lib <- withr::local_tempdir()
   pkg <- list(package = "TestMissing", path = file.path(lib, "missing"))
   expect_error(run_vignettes(pkg, lib), class = "covr_error")
+})
+
+test_that("run_vignettes handles package paths containing quotes (#774)", {
+  lib <- withr::local_tempdir()
+  name <- if (is_windows()) "O'Brien" else "O'Brien \"pkg\" \\"
+  pkg <- list(package = "TestQuotes", path = file.path(lib, name))
+  dir.create(pkg$path)
+  writeLines("Package: TestQuotes", file.path(pkg$path, "DESCRIPTION"))
+
+  expect_no_error(run_vignettes(pkg, lib))
+})
+
+test_that("package_coverage works with special characters in paths (#774)", {
+  dir <- file.path(withr::local_tempdir(), special_path_name())
+  dir.create(dir)
+  file.copy(test_path("TestS4"), dir, recursive = TRUE)
+
+  expect_output(
+    cov <- package_coverage(
+      file.path(dir, "TestS4"),
+      type = "all",
+      code = "a(1)",
+      install_path = file.path(dir, "lib"),
+      show_code_output = TRUE
+    ),
+    "> a(1)",
+    fixed = TRUE
+  )
+  df <- tally_coverage(cov)
+  expect_equal(unique(df$filename), "R/TestS4.R")
+  expect_equal(df$value, c(7, 4, 3, 1, 1, 1))
+})
+
+test_that("package_coverage works with a relative install_path (#774)", {
+  pkg <- normalizePath(test_path("TestSummary"))
+  withr::local_dir(withr::local_tempdir())
+  cov <- package_coverage(pkg, install_path = "lib")
+  expect_equal(percent_coverage(cov), 50)
+})
+
+test_that("package_coverage works with a package path in another case (#774)", {
+  dir <- withr::local_tempdir()
+  file.copy(test_path("TestSummary"), dir, recursive = TRUE)
+  path <- file.path(dir, "testsummary")
+  skip_if_not(dir.exists(path), "The file system is case-sensitive")
+  cov <- package_coverage(path)
+  expect_equal(percent_coverage(cov), 50)
+  expect_equal(unique(as.data.frame(cov)$filename), "R/TestSummary.R")
+})
+
+test_that("package_coverage works with a package path in another Unicode normalization form (#774)", {
+  dir <- withr::local_tempdir()
+  dir.create(file.path(dir, "e\u0301"))
+  file.copy(
+    test_path("TestSummary"),
+    file.path(dir, "e\u0301"),
+    recursive = TRUE
+  )
+  path <- file.path(dir, "\u00e9", "TestSummary")
+  skip_if_not(
+    dir.exists(path),
+    "The file system tells normalization forms apart"
+  )
+  cov <- package_coverage(path)
+  expect_equal(percent_coverage(cov), 50)
+  expect_equal(unique(as.data.frame(cov)$filename), "R/TestSummary.R")
+})
+
+test_that("package_coverage errors for libraries R can't use (#774)", {
+  expect_snapshot(check_library_path("/x/a[1]b/lib"), error = TRUE)
+})
+
+test_that("package_coverage errors for R files R CMD INSTALL misnames (#774)", {
+  skip_on_os("windows")
+  withr::local_dir(withr::local_tempdir())
+  dir.create(file.path("pkg", "R"), recursive = TRUE)
+  file.create(file.path("pkg", "R", "a\"b.R"))
+  expect_snapshot(
+    check_source_paths(list(package = "pkg", path = "pkg")),
+    error = TRUE
+  )
 })
 
 test_that("package_coverage measures installed packages (#638)", {
@@ -325,7 +481,7 @@ test_that("covr.allow_failures returns coverage despite test failures", {
 test_that("package_coverage reports bad trace files", {
   code <- paste0(
     "writeBin(as.raw(1:5), file.path(",
-    "Sys.getenv('COVERAGE_DIR', .libPaths()[1]), 'covr_trace_corrupt'))"
+    "Sys.getenv('COVR_TRACE_DIR', .libPaths()[1]), 'covr_trace_corrupt'))"
   )
   pkg <- test_path("TestSummary")
 
@@ -381,6 +537,68 @@ test_that("package_coverage warns about processes that did not save a trace", {
   )
   expect_gt(values[["test_me"]], 0)
   expect_equal(values[["dont_test_me"]], 0)
+})
+
+test_that("package_coverage works if its tests measure a package that imports it (#786)", {
+  # The tests of TestNestedOuter call `outer_fun()` twice, and measure the
+  # coverage of TestNestedInner, whose test calls it once more, and whose file
+  # has an expression at the same position as one of TestNestedOuter.
+  # Under rcmdcheck, R_PROFILE is callr's site profile, which sets
+  # `.libPaths()` to the libraries of the check. `R CMD INSTALL` of R 4.1 on
+  # Windows reads it, so it can't find TestNestedOuter in its install library.
+  withr::local_envvar(
+    COVR_NESTED_INNER = normalizePath(test_path("TestNestedInner")),
+    R_ENVIRON = NA,
+    R_PROFILE = NA
+  )
+  cov <- package_coverage(test_path("TestNestedOuter"))
+  expect_equal(tally_coverage(cov)$value, c(3, 3))
+})
+
+test_that("package_coverage measures several packages together", {
+  # TestNestedInner imports TestNestedOuter, so it is installed after it, and
+  # its test runs `outer_fun()` once more than the two calls of
+  # TestNestedOuter's tests. Both files have an expression at the same
+  # position.
+  withr::local_envvar(R_ENVIRON = NA, R_PROFILE = NA)
+  cov <- package_coverage(
+    test_path(c("TestNestedInner", "TestNestedOuter"))
+  )
+  df <- tally_coverage(cov)
+  expect_equal(
+    df$filename,
+    rep(c("TestNestedInner/R/utils.R", "TestNestedOuter/R/utils.R"), each = 2)
+  )
+  expect_equal(df$value, c(1, 1, 3, 3))
+  expect_equal(attr(cov, "root"), normalize_path(test_path(".")))
+  expect_equal(coverage_base_path(cov), normalize_path(test_path(".")))
+  expect_equal(get_package_name(cov), "coverage")
+  expect_equal(
+    attr(cov, "package")$package,
+    c("TestNestedInner", "TestNestedOuter")
+  )
+})
+
+test_that("package_coverage records the test files of several packages in their directories", {
+  withr::local_envvar(R_ENVIRON = NA, R_PROFILE = NA)
+  withr::local_options(covr.record_tests = TRUE)
+  cov <- package_coverage(
+    test_path(c("TestNestedInner", "TestNestedOuter"))
+  )
+  expect_setequal(
+    tally_tests(cov)$test_file,
+    c(
+      "TestNestedInner/tests/testthat/test-inner.R",
+      "TestNestedOuter/tests/testthat/test-nested.R"
+    )
+  )
+})
+
+test_that("package_coverage errors for the same package twice", {
+  expect_snapshot(
+    package_coverage(test_path(c("TestSummary", "TestSummary"))),
+    error = TRUE
+  )
 })
 
 test_that("package_coverage works if the site libraries are removed (#560)", {

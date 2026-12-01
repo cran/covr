@@ -209,7 +209,7 @@ test_that("the C counter counts, survives retracing and resets", {
   # still counts into its own trace once it is traced again
   env$f(1)
   clear_counters()
-  expect_length(.Call(covr_counter_take), 0L)
+  expect_length(.Call(covr_counter_take, FALSE), 0L)
   expect_length(ls(.counters), 0)
   env$g <- trace_calls(original)
   env$f(1)
@@ -220,7 +220,7 @@ test_that("the C counter counts, survives retracing and resets", {
 test_that("the C counter counts keys by their string, ignoring unknown keys", {
   clear_counters()
   withr::defer(clear_counters())
-  .Call(covr_counter_reset)
+  .Call(covr_counter_reset, FALSE)
   utf8 <- enc2utf8("R/\u00e9.R:1:1")
   latin1 <- iconv(utf8, "UTF-8", "latin1")
   expect_identical(Encoding(latin1), "latin1")
@@ -230,7 +230,7 @@ test_that("the C counter counts keys by their string, ignoring unknown keys", {
   for (key in c("a.R:1:1", "a.R:1:1", utf8, latin1, "unknown.R:1:1")) {
     expect_null(.Call(covr_count, key))
   }
-  counts <- .Call(covr_counter_take)
+  counts <- .Call(covr_counter_take, FALSE)
   expect_equal(counts[["a.R:1:1"]], 2)
   expect_equal(counts[[utf8]], 2)
   expect_length(counts, 2L)
@@ -268,9 +268,9 @@ test_that("is_traced() finds the counter at the start of the body, or anywhere",
 test_that("the C counter grows to many keys of different encodings", {
   clear_counters()
   withr::defer(clear_counters())
-  .Call(covr_counter_reset)
+  .Call(covr_counter_reset, FALSE)
   take <- function() {
-    x <- .Call(covr_counter_take)
+    x <- .Call(covr_counter_take, FALSE)
     setNames(as.numeric(x), enc2utf8(names(x)))
   }
   count <- function(key) .Call(covr_count, key)
@@ -320,7 +320,7 @@ test_that("a `.Call` where the traced functions live doesn't mask the counter", 
     env
   )
   trace_environment(env)
-  withr::defer(reset_traces())
+  withr::defer(untrace_scope())
   expect_equal(env$f(1), 2)
   # Tracing again doesn't instrument the traced function again
   trace_environment(env)
@@ -497,6 +497,25 @@ test_that("if nested in other calls (#279)", {
   expect_equal(res$first_column[res$value == 0], c(5, 20, 51, 32, 11, 42))
 })
 
+test_that("traced if/else gives the same results after deparsing (#776)", {
+  src <- "function(a, b) {
+  x <- if (!is.null(a)) a else b
+  y <- character()
+  if (is.null(a))
+    for (i in 1) y <- 'loop'
+  else
+    y <- 'else'
+  c(x, y)
+}"
+  f <- eval(parse(text = src, keep.source = TRUE)[[1]], new.env())
+  traced <- trace_calls(f)
+  reparsed <- eval(str2lang(paste(deparse(traced), collapse = "\n")))
+
+  for (a in list(NULL, "a")) {
+    expect_identical(reparsed(a, "b"), f(a, "b"))
+  }
+})
+
 test_that("switch", {
   f <-
     'f <- function(x) {
@@ -592,6 +611,96 @@ test_that("switch with drop through and the base pipe (#630)", {
   res <- as.data.frame(code_coverage(f, 'f("a");f("b");f("c")'))
   expect_equal(res$first_line, c(2, 5, 6, 7))
   expect_equal(res$value, c(3, 2, 1, 0))
+})
+
+test_that("base pipe with named placeholder maps srcrefs correctly", {
+  skip_if(getRversion() < "4.2.0")
+
+  f <-
+    "f <- function(x) {
+  x |>
+    switch(
+      EXPR = _,
+      a = 1,
+      b = 2
+    )
+}"
+
+  res <- as.data.frame(code_coverage(f, 'f("a")'))
+  expect_equal(res$first_line, c(2, 5, 6))
+  expect_equal(res$value, c(1, 1, 0))
+
+  g <-
+    'g <- function(x) {
+  (if (x)
+    "a"
+  else
+    "b") |> paste(x = _)
+}'
+
+  res_g <- as.data.frame(code_coverage(g, "g(TRUE)"))
+  expect_equal(res_g$first_line, c(2, 2, 3, 5))
+  expect_equal(res_g$value, c(1, 1, 1, 0))
+
+  h <-
+    "h <- function(x) {
+  x |>
+    switch(
+      EXPR = _,
+      a = ,
+      b = 2,
+      c = 3
+    )
+}"
+
+  res_h <- as.data.frame(code_coverage(h, 'h("a")'))
+  expect_equal(res_h$first_line, c(2, 6, 7))
+  expect_equal(res_h$value, c(1, 1, 0))
+})
+
+test_that("base pipe with extraction placeholder maps srcrefs correctly", {
+  skip_if(getRversion() < "4.3.0")
+
+  f <-
+    "f <- function(x) {
+  (if (x) list(a = 1) else list(a = 2)) |> _$a
+}"
+
+  res <- as.data.frame(code_coverage(f, "f(TRUE)"))
+  expect_equal(res$first_column, c(3, 8, 11, 28))
+  expect_equal(res$value, c(1, 1, 1, 0))
+
+  g <-
+    "g <- function(xs) {
+  lapply(xs, function(i) if (i > 1) i else 0) |> _[[if (xs[[1]] > 0) 2 else 1]]
+}"
+
+  res_g <- as.data.frame(code_coverage(g, "g(1:3)"))
+  expect_equal(res_g$first_column, c(3, 30, 37, 44, 57, 70, 77))
+  expect_equal(res_g$value, c(1, 3, 2, 1, 1, 1, 0))
+
+  # The placeholder of a longer extraction chain isn't mapped
+  h <-
+    "h <- function(x) {
+  (if (x) list(a = list(b = 1)) else list(a = list(b = 2))) |> _$a$b
+}"
+
+  res_h <- as.data.frame(code_coverage(h, "h(TRUE)"))
+  expect_equal(res_h$first_line, 2)
+  expect_equal(res_h$value, 1)
+})
+
+test_that("if nested in subsets and extractions", {
+  f <- "f <- function(x, i) {
+  x[if (i) 1 else 2] <- 0
+  x[, if (i) 1 else 2, drop = FALSE]
+  (if (i) list(a = 1) else list(a = 2))$a
+}"
+
+  res <- as.data.frame(code_coverage(f, "f(matrix(1:4, 2), TRUE)"))
+  expect_equal(res$first_line, rep(2:4, each = 4))
+  expect_equal(res$first_column, c(3, 9, 12, 19, 3, 11, 14, 21, 3, 8, 11, 28))
+  expect_equal(res$value, rep(c(1, 1, 1, 0), 3))
 })
 
 test_that("switch with ellipses", {
@@ -710,4 +819,73 @@ test_that("corner-cases are handled as expected", {
   )
 
   expect_equal(as.data.frame(cov), readRDS("corner-cases.Rds"))
+})
+
+test_that("scopes count the same key separately and as_coverage() strips the prefix", {
+  local_clean_traces()
+  src <- srcfilecopy("utils.R", c("a", "b"))
+  ref <- srcref(src, c(1, 1, 1, 1))
+  new_counter_in <- function(scope, fun) {
+    old <- the$scope
+    the$scope <- scope
+    on.exit(the$scope <- old)
+    new_counter(ref, fun)
+  }
+  anonymous <- new_counter_in("", "f")
+  pkg <- new_counter_in("pkg", "g")
+  expect_equal(pkg, paste0("pkg/", anonymous))
+
+  .Call(covr_count, anonymous)
+  .Call(covr_count, anonymous)
+  .Call(covr_count, pkg)
+  sync_counts()
+  expect_equal(.counters[[anonymous]]$value, 2)
+  expect_equal(.counters[[pkg]]$value, 1)
+
+  expect_equal(names(scope_counters("pkg")), pkg)
+  cov <- as_coverage(scope_counters("pkg"))
+  expect_named(cov, anonymous)
+  expect_equal(cov[[1]]$value, 1)
+  expect_equal(as_coverage(scope_counters(""))[[1]]$value, 2)
+  # The prefix is kept where it tells traces with the same key apart
+  expect_setequal(names(as_coverage(.counters)), c(anonymous, pkg))
+})
+
+test_that("clear_counters() of a scope keeps the synced counts of other scopes", {
+  local_clean_traces()
+  .counters[["a.R:1"]] <- list(value = 0)
+  .counters[["pkg/a.R:1"]] <- list(value = 0)
+  register_count(c("a.R:1", "pkg/a.R:1"))
+  .Call(covr_count, "a.R:1")
+  .Call(covr_count, "pkg/a.R:1")
+
+  clear_counters("")
+  expect_equal(ls(.counters), "pkg/a.R:1")
+  sync_counts()
+  expect_equal(.counters[["pkg/a.R:1"]]$value, 1)
+
+  .counters$branches <- new.env(parent = emptyenv())
+  .counters$branches[["pkg/a.R:1"]] <- list(value = c(2, 1))
+  zero_counters("")
+  expect_equal(.counters[["pkg/a.R:1"]]$value, 1)
+  expect_equal(.counters$branches[["pkg/a.R:1"]]$value, c(2, 1))
+  zero_counters("pkg")
+  expect_equal(.counters[["pkg/a.R:1"]]$value, 0)
+  expect_equal(.counters$branches[["pkg/a.R:1"]]$value, c(0, 0))
+
+  # Without other traces, everything is cleared
+  clear_counters("pkg")
+  expect_length(ls(.counters), 0)
+})
+
+test_that("clear_counters() removes dot-prefixed keys", {
+  clear_counters()
+  withr::defer(clear_counters())
+
+  .counters[[".hidden.R:1:1"]] <- list(value = 1, functions = "f")
+  .current_test[[".hidden"]] <- "test"
+
+  clear_counters()
+
+  expect_length(ls(.counters, all.names = TRUE), 0L)
 })

@@ -40,7 +40,7 @@ test_that("package_coverage() instruments functions that .onLoad() creates", {
         "stopifnot(TestInstrument:::made(1) == 2)",
         "stopifnot(TestInstrument:::made_lazy(1) == 23)",
         "covr:::sync_counts()",
-        "keys <- grep('^<text>', ls(covr:::.counters), value = TRUE)",
+        "keys <- grep('^TestInstrument/<text>', ls(covr:::.counters), value = TRUE)",
         "stopifnot(length(keys) > 0)",
         "stopifnot(sum(vapply(keys, function(k) covr:::.counters[[k]]$value, numeric(1))) > 0)",
         "TestInstrument::f(1)"
@@ -120,9 +120,7 @@ test_that("instrument_installed_package() leaves the installed package if it fai
   lib <- withr::local_tempdir()
   pkg <- as_package(test_path("TestInstrument"))
   install_package(pkg, lib, getOption("covr.flags"), TRUE, byte_compile = FALSE)
-  clear_counters()
-  withr::defer(clear_counters())
-  withr::defer(the$traced_env <- NULL)
+  local_clean_traces()
   withr::defer(unloadNamespace("TestInstrument"))
   local_mocked_bindings(
     portable_srcfiles = function(...) {
@@ -177,7 +175,7 @@ test_that("instrument_package() warns if the package can't be instrumented", {
 test_that("package_coverage() instruments the package when it is loaded if it can't ahead of time", {
   skip_on_cran()
   local_install_defaults()
-  local_mocked_bindings(instrument_package = function(...) NULL)
+  withr::local_options(covr.install_instrument = FALSE)
   cov <- package_coverage(
     test_path("TestInstrument"),
     type = "none",
@@ -187,6 +185,42 @@ test_that("package_coverage() instruments the package when it is loaded if it ca
   df <- as.data.frame(cov)
   expect_equal(df$value[df$first_line == 16L], 1)
   expect_equal(df$value[df$first_line == 18L], 0)
+})
+
+test_that("process_status() decodes the status of a process", {
+  skip_on_os("windows")
+  status <- function(command) {
+    pid <- sys::exec_background("sh", c("-c", command))
+    process_status(pid, wait = TRUE)
+  }
+  expect_identical(status("exit 0"), 0L)
+  expect_identical(status("exit 3"), 3L)
+  # Killed by a signal, as `SIGKILL` and `SIGINT` are
+  expect_identical(status("kill -9 $$"), -1L)
+  expect_identical(status("kill -2 $$"), -1L)
+
+  pid <- sys::exec_background("sleep", "5")
+  withr::defer(tools::pskill(pid, tools::SIGKILL))
+  expect_true(is.na(process_status(pid, wait = FALSE)))
+  tools::pskill(pid, tools::SIGKILL)
+  expect_identical(process_status(pid, wait = TRUE), -1L)
+})
+
+test_that("instrument_package() doesn't read files while the process runs", {
+  skip_on_os("windows")
+  pkg <- list(package = "pkg")
+  lib <- withr::local_tempdir()
+  killed <- FALSE
+  local_mocked_bindings(
+    start_instrument = function(...) {
+      list(pkg = pkg, install_path = lib, pid = 1L, output = character())
+    },
+    # As an interrupt while waiting does
+    process_status = function(...) stop("interrupted"),
+    cancel_instrument = function(jobs) killed <<- TRUE
+  )
+  expect_error(instrument_package(pkg, lib), "interrupted")
+  expect_true(killed)
 })
 
 test_that("restore_counters() errors without the saved counters", {
@@ -199,9 +233,7 @@ test_that("restore_counters() errors without the saved counters", {
 })
 
 test_that("restore_counters() keeps the counts of a namespace that is restored again", {
-  clear_counters()
-  withr::defer(clear_counters())
-  withr::defer(the$traced_env <- NULL)
+  local_clean_traces()
   ns <- new.env()
   file <- withr::local_tempfile()
   counters <- new.env()
@@ -218,9 +250,7 @@ test_that("restore_counters() keeps the counts of a namespace that is restored a
 })
 
 test_that("restore_counters() instruments a package that is loaded again", {
-  clear_counters()
-  withr::defer(clear_counters())
-  withr::defer(the$traced_env <- NULL)
+  local_clean_traces()
   file <- withr::local_tempfile()
   counters <- new.env()
   counters[["a.R:1:1"]] <- list(value = 0, functions = "a")
@@ -239,9 +269,7 @@ test_that("restore_counters() instruments a package that is loaded again", {
 })
 
 test_that("restore_counters() errors if `.onLoad()` defined a `.Call` that masks the saved counters", {
-  clear_counters()
-  withr::defer(clear_counters())
-  withr::defer(the$traced_env <- NULL)
+  local_clean_traces()
   withr::defer(the$trace_error <- NULL)
   file <- withr::local_tempfile()
   counters <- new.env()
@@ -398,7 +426,7 @@ test_that("instrumenting after installing gives the traces of instrumenting when
   }
   after_install <- run()
   when_loaded <- local({
-    local_mocked_bindings(instrument_package = function(...) NULL)
+    withr::local_options(covr.install_instrument = FALSE)
     run()
   })
 
@@ -420,4 +448,74 @@ test_that("instrumenting after installing gives the traces of instrumenting when
   }
   expect_gt(nrow(traces(after_install)), 4L)
   expect_equal(traces(after_install), traces(when_loaded), ignore_attr = TRUE)
+})
+
+test_that("restore_counters() keeps the counters and counts of other packages", {
+  local_clean_traces()
+  local_mocked_bindings(env_scope = function(env) attr(env, "scope"))
+  save_counters <- function(key) {
+    file <- withr::local_tempfile(.local_envir = parent.frame())
+    counters <- new.env()
+    counters[[key]] <- list(value = 0, functions = "f")
+    saveRDS(counters, file)
+    file
+  }
+  file_a <- save_counters("A/a.R:1:1")
+  file_b <- save_counters("B/a.R:1:1")
+  ns_a <- structure(new.env(), scope = "A")
+  ns_b <- structure(new.env(), scope = "B")
+
+  restore_counters(ns_a, file_a)
+  .Call(covr_count, "A/a.R:1:1")
+  restore_counters(ns_b, file_b)
+  sync_counts()
+
+  expect_equal(.counters[["A/a.R:1:1"]]$value, 1)
+  expect_equal(.counters[["B/a.R:1:1"]]$value, 0)
+  expect_equal(scope_entry("A")$counters_file, file_a)
+  expect_equal(scope_entry("B")$counters_file, file_b)
+  expect_equal(scope_entry("A")$counters_keys, "A/a.R:1:1")
+  expect_equal(process_trace("B")$counters_file, file_b)
+})
+
+test_that("restore_counters() saves the counts of a package loaded from another library", {
+  local_clean_traces()
+  local_mocked_bindings(env_scope = function(env) attr(env, "scope"))
+  save_counters <- function() {
+    file <- withr::local_tempfile(.local_envir = parent.frame())
+    counters <- new.env()
+    counters[["A/a.R:1:1"]] <- list(value = 0, functions = "f")
+    saveRDS(counters, file)
+    file
+  }
+  file1 <- save_counters()
+  file2 <- save_counters()
+  traces <- withr::local_tempdir()
+  ns1 <- structure(new.env(), scope = "A")
+  ns2 <- structure(new.env(), scope = "A")
+
+  restore_counters(ns1, file1)
+  entry <- scope_entry("A")
+  entry$trace_dir <- traces
+  .Call(covr_count, "A/a.R:1:1")
+  restore_counters(ns2, file2)
+  sync_counts()
+
+  # The counts of the first library are saved, with its counters
+  saved <- list.files(traces, "^covr_trace_", full.names = TRUE)
+  expect_length(saved, 1L)
+  trace <- readRDS(saved)
+  expect_equal(
+    basename(trace$counters_file),
+    paste0("covr_counters_", unname(tools::md5sum(file1)), ".rds")
+  )
+  expect_equal(unname(trace$counts), 1)
+  # The second one starts from zero
+  expect_equal(.counters[["A/a.R:1:1"]]$value, 0)
+  expect_equal(scope_entry("A")$counters_file, file2)
+  expect_identical(scope_entry("A")$env, ns2)
+
+  # Back to the first library
+  restore_counters(ns1, file1)
+  expect_equal(scope_entry("A")$counters_file, file1)
 })

@@ -166,7 +166,7 @@ is_missing_arg <- function(x) {
 }
 
 new_branch <- function(src_ref, parent_functions, labels) {
-  key <- key(src_ref)
+  key <- paste0(scope_prefix(the$scope), key(src_ref))
   if (is.null(.counters$branches)) {
     .counters$branches <- new.env(parent = emptyenv())
   }
@@ -267,19 +267,23 @@ record_branch <- function(key, i) {
   invisible()
 }
 
-zero_branches <- function() {
+zero_branches <- function(scope = NULL) {
   branches <- .counters$branches
   if (is.null(branches)) {
     return()
   }
-  for (key in ls(branches, all.names = TRUE)) {
+  keys <- ls(branches, all.names = TRUE)
+  if (!is.null(scope)) {
+    keys <- keys[in_scope(keys, scope)]
+  }
+  for (key in keys) {
     branches[[key]]$value[] <- 0
   }
 }
 
 # The decisions as a list sorted by key, or `NULL` if there are none.
 as_branch_list <- function(x) {
-  if (is.null(x)) {
+  if (!length(x)) {
     return(NULL)
   }
   x <- as.list(x, all.names = TRUE)
@@ -324,14 +328,20 @@ subset_branches <- function(branches, counters) {
   counter_files <- srcref_filenames(counters)
   counter_start <- position(counters, 1L, 2L)
   counter_end <- position(counters, 3L, 4L)
+  # Only the traces of the same file are compared, which is much faster for
+  # many files
+  by_file <- split(seq_along(counters), counter_files)
   files <- srcref_filenames(branches)
   start <- position(branches, 1L, 2L)
   end <- position(branches, 3L, 4L)
+  file_index <- match(files, names(by_file))
   keep <- vlapply(seq_along(branches), function(i) {
+    if (is.na(file_index[[i]])) {
+      return(FALSE)
+    }
+    j <- by_file[[file_index[[i]]]]
     any(
-      counter_files == files[[i]] &
-        counter_start >= start[[i]] &
-        counter_end <= end[[i]],
+      counter_start[j] >= start[[i]] & counter_end[j] <= end[[i]],
       na.rm = TRUE
     )
   })

@@ -37,8 +37,8 @@ trace_calls <- function(
       # process where the key isn't registered, e.g. one that a traced
       # function was sent to, the call runs but doesn't count.
       as.call(list(
-        the$dot_call %||% as.symbol(".Call"),
-        call(":::", as.symbol("covr"), as.symbol("covr_count")),
+        the$count_call %||% the$dot_call %||% as.symbol(".Call"),
+        count_routine(),
         key
       ))
     }
@@ -123,6 +123,12 @@ trace_calls <- function(
         src_ref,
         MoreArgs = list(parent_functions = parent_functions)
       ))
+      # The counters are `if` calls without `else`, so if the first branch of
+      # an `if` with an `else` ends with one, `deparse()` writes code that
+      # gives that `else` to the counter when it is parsed again (#776).
+      if (is_if_else(x) && !is_brace_call(res[[3L]])) {
+        res[[3L]] <- call("{", res[[3L]])
+      }
       # Branch coverage is opt-in, and only changes the instrumentation when
       # it is enabled (#279).
       if (!is.null(own_ref) && isTRUE(getOption("covr.branch_coverage"))) {
@@ -161,15 +167,19 @@ trace_calls <- function(
       fun_body <- trace_calls(fun_body, parent_functions)
     }
 
-    new_formals <- trace_formals(
-      formals(x),
-      parent_functions,
-      attr(x, "srcref")
-    )
-    if (is.null(new_formals)) {
-      new_formals <- list()
+    # The default arguments of the base packages aren't traced (see
+    # `instrument_base_r()`), as `R CMD check` compares them with the docs.
+    if (!isFALSE(the$trace_formals)) {
+      new_formals <- trace_formals(
+        formals(x),
+        parent_functions,
+        attr(x, "srcref")
+      )
+      if (is.null(new_formals)) {
+        new_formals <- list()
+      }
+      formals(x) <- new_formals
     }
-    formals(x) <- new_formals
     body(x) <- fun_body
     x
   } else if (is.pairlist(x)) {
@@ -187,6 +197,16 @@ trace_calls <- function(
 .counters <- new.env(parent = emptyenv())
 .current_test <- new.env(parent = emptyenv())
 
+# The expression for the native routine that the counters call: by default
+# `covr:::covr_count`, or `the$count_routine`, which `instrument_base_r()` sets
+# to an expression for a routine that the loader of base binds, as the
+# instrumented code of base R can't call `:::`. It also sets `the$count_call` to
+# an expression for `.Call`, as `R CMD check` of the base packages would report
+# every counter that calls `.Call` with a routine it can't find.
+count_routine <- function() {
+  the$count_routine %||% call(":::", as.symbol("covr"), as.symbol("covr_count"))
+}
+
 # Make `covr_count()` count the evaluations of `key` (see src/count.c). A key
 # keeps its count for the life of the process, also after `clear_counters()`,
 # so instrumented functions always count into their own trace.
@@ -197,7 +217,8 @@ register_count <- function(key) {
 # Add the counts held in C to the values of the traces and reset them. Call
 # before reading the values of `.counters`.
 sync_counts <- function() {
-  counts <- .Call(covr_counter_take)
+  # Not those of base R, which saves its own (see `instrument_base_r()`)
+  counts <- .Call(covr_counter_take, FALSE)
   keys <- names(counts)
   # By position, as looking up each count by name takes quadratic time
   for (i in seq_along(counts)) {
@@ -215,7 +236,7 @@ sync_counts <- function() {
 # @param src_ref a `srcref()`
 # @param parent_functions the functions that this srcref is contained in.
 new_counter <- function(src_ref, parent_functions) {
-  key <- key(src_ref)
+  key <- paste0(scope_prefix(the$scope), key(src_ref))
   # Keep the counts of a trace that already exists, e.g. when a function is
   # replaced in an environment that is traced again (#641).
   if (is.null(.counters[[key]]$value)) {
@@ -264,6 +285,14 @@ is_traced <- function(fun) {
     has_count_call(x)
 }
 
+is_if_else <- function(x) {
+  length(x) == 4L && identical(x[[1L]], as.name("if"))
+}
+
+is_brace_call <- function(x) {
+  is.call(x) && is_brace(x[[1L]])
+}
+
 # Whether `x` is `if (TRUE) { <count call>; expr }`, as added by
 # `trace_calls()`, or a `{` call that starts with it.
 starts_with_count <- function(x) {
@@ -296,32 +325,102 @@ has_count_call <- function(x) {
   FALSE
 }
 
-# Clear all previous counters
-clear_counters <- function() {
-  .Call(covr_counter_reset)
-  rm(envir = .counters, list = ls(envir = .counters))
+# Clear the traces of one scope, or all traces of all scopes if `scope` is
+# `NULL`. The traces of a package are cleared when it is traced again, which
+# must not touch the traces of other packages loaded in the process (#786).
+clear_counters <- function(scope = NULL) {
+  if (!is.null(scope)) {
+    # Counts in C that belong to other scopes are only added to their traces
+    # by `sync_counts()`, and the reset of a full clear would lose them.
+    sync_counts()
+    keys <- ls(.counters, all.names = TRUE)
+    rm(envir = .counters, list = keys[in_scope(keys, scope)])
+    branches <- .counters[["branches"]]
+    if (is.environment(branches)) {
+      keys <- ls(branches, all.names = TRUE)
+      rm(envir = branches, list = keys[in_scope(keys, scope)])
+    }
+    # Without other traces there is nothing to keep, so clear it all, as this
+    # also drops the recorded tests.
+    if (
+      length(setdiff(ls(.counters, all.names = TRUE), c("tests", "branches")))
+    ) {
+      return(invisible())
+    }
+  }
+  .Call(covr_counter_reset, FALSE)
+  rm(envir = .counters, list = ls(envir = .counters, all.names = TRUE))
   rm(envir = .current_test, list = ls(envir = .current_test))
-  the$counters_file <- NULL
-  the$counters_keys <- NULL
+  invisible()
 }
 
-# Set the counts of all traces to zero, keeping the traces themselves.
-zero_counters <- function() {
-  .Call(covr_counter_reset)
-  for (key in setdiff(
-    ls(.counters, all.names = TRUE),
-    c("tests", "branches")
-  )) {
+# Set the counts of the traces of one scope, or of all scopes, to zero,
+# keeping the traces themselves.
+zero_counters <- function(scope = NULL) {
+  keys <- ls(.counters, all.names = TRUE)
+  if (is.null(scope)) {
+    .Call(covr_counter_reset, FALSE)
+    keys <- setdiff(keys, c("tests", "branches"))
+  } else {
+    # Add the counts of other scopes to their traces before they are reset
+    sync_counts()
+    keys <- keys[in_scope(keys, scope)]
+  }
+  for (key in keys) {
     .counters[[key]]$value <- 0
   }
-  zero_branches()
+  zero_branches(scope)
+}
+
+# Whether each of `keys` is the key of a trace in `scope`. Keys of other scopes
+# start with "<scope>/", and keys of `anonymous_scope` have no "/", as they
+# only have the base name of a file.
+in_scope <- function(keys, scope) {
+  trace <- !(keys %in% c("tests", "branches"))
+  if (identical(scope, anonymous_scope)) {
+    trace & !grepl("/", keys, fixed = TRUE)
+  } else {
+    trace & startsWith(keys, scope_prefix(scope))
+  }
+}
+
+scope_prefix <- function(scope) {
+  if (identical(scope, anonymous_scope)) "" else paste0(scope, "/")
+}
+
+# The traces of `scope` as a list, with the recorded tests, which are shared
+# by all scopes, and an environment with the branches of the scope.
+scope_counters <- function(scope) {
+  counters <- as.list(.counters, all.names = TRUE)
+  keys <- names(counters) %||% character()
+  res <- counters[in_scope(keys, scope)]
+  if (!is.null(counters[["tests"]])) {
+    res[["tests"]] <- counters[["tests"]]
+  }
+  branches <- counters[["branches"]]
+  if (is.environment(branches)) {
+    keys <- ls(branches, all.names = TRUE)
+    keys <- keys[in_scope(keys, scope)]
+    if (length(keys)) {
+      res[["branches"]] <- list2env(
+        mget(keys, envir = branches),
+        parent = emptyenv()
+      )
+    }
+  }
+  res
 }
 
 # Generate a key for a call
 #
+# The keys are made with the base name of the file, except for the code of base
+# R (see `count_routine()`), which has many files with the same name in
+# different packages.
+#
 # @param x the srcref of the call to create a key for
 key <- function(x) {
-  paste(collapse = ":", c(get_source_filename(x), x))
+  full_names <- !is.null(the$count_routine)
+  paste(collapse = ":", c(get_source_filename(x, full.names = full_names), x))
 }
 
 # Trace the default values of the arguments of a function whose srcref is

@@ -15,6 +15,24 @@ test_that("large counts are not written in scientific notation", {
   )
 })
 
+test_that("non-ASCII file names are written as UTF-8", {
+  file <- file.path(withr::local_tempdir(), "\u00e9.R")
+  writeLines("f <- function() 1", file, useBytes = TRUE)
+  cov <- file_coverage(file, local_r_file("f()"))
+
+  tmp <- withr::local_tempfile(fileext = ".info")
+  lcov(cov, file = tmp)
+  bytes <- readBin(tmp, "raw", file.size(tmp))
+  expected <- charToRaw(enc2utf8("\u00e9.R"))
+  n <- length(expected)
+  found <- vapply(
+    seq_len(length(bytes) - n + 1),
+    function(i) identical(bytes[i:(i + n - 1)], expected),
+    logical(1)
+  )
+  expect_gt(sum(found), 0)
+})
+
 test_that("functions sharing a line give a single line record", {
   cov <- code_coverage("f <- function() 1; g <- function() 2", "f()")
   out <- lcov(cov, withr::local_tempfile())
@@ -95,4 +113,19 @@ test_that("code without function names has no function records", {
     grep("^(FN|FNDA|FNF|FNH|DA|LF|LH):", out, value = TRUE),
     c("FNF:0", "FNH:0", "DA:1,1", "LF:1", "LH:1")
   )
+})
+
+test_that("functions are written on a line that has a line record (#791)", {
+  cov <- code_coverage(
+    "f <- function() {\n  1\n  2\n}\ng <- function() 3",
+    "f(); g()"
+  )
+  # The first expression of `f` is on a line that has no line record, e.g. a
+  # doc string, and `g` has none
+  excluded <- list(c(2, 5))
+  names(excluded) <- attr(cov[[1]]$srcref, "srcfile")$filename
+  attr(cov, "excluded_lines") <- excluded
+  out <- lcov(cov, withr::local_tempfile())
+  expect_equal(grep("^FN:", out, value = TRUE), "FN:3,f")
+  expect_equal(grep("^DA:", out, value = TRUE), "DA:3,1")
 })

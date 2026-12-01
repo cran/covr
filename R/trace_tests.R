@@ -237,10 +237,22 @@ test_info <- function(tests, x) {
   )
 
   # tools::testInstalledPackage() runs the tests from a copy of the tests
-  # directory, `<pkg>-tests`, in the temporary library.
-  pkg <- attr(x, "package")$package
-  if (!is.null(pkg)) {
-    file <- sub(paste0("^.*/", pkg, "/", pkg, "-tests/"), "tests/", file)
+  # directory, `<pkg>-tests`, in the temporary library. With several packages,
+  # the tests of each are in the `tests` directory of its source.
+  pkgs <- attr(x, "package")
+  for (i in seq_along(pkgs$package)) {
+    pkg <- gsub(".", "\\.", pkgs$package[[i]], fixed = TRUE)
+    tests_dir <- if (length(pkgs$package) > 1L) {
+      paste0(pkgs$path[[i]], "/tests/")
+    } else {
+      "tests/"
+    }
+    m <- regexpr(paste0("^.*/", pkg, "/", pkg, "-tests/"), file)
+    found <- !is.na(m) & m > 0
+    file[found] <- paste0(
+      tests_dir,
+      substring(file[found], attr(m, "match.length")[found] + 1)
+    )
   }
   file <- to_relative_path(file, attr(x, "root"))
 
@@ -367,10 +379,7 @@ update_current_test <- function() {
 
   has_srcfile <- viapply(syscall_srcfile, length) > 0L
   srcfile_tmp <- logical(length(has_srcfile))
-  srcfile_tmp[has_srcfile] <- startsWith(
-    syscall_srcfile[has_srcfile],
-    normalizePath(.libPaths()[[1]], mustWork = FALSE)
-  )
+  srcfile_tmp[has_srcfile] <- in_installed_tests(syscall_srcfile[has_srcfile])
 
   test_frames <- if (any(srcfile_tmp)) {
     # if possible, try to take any frames within the temporary library
@@ -442,6 +451,22 @@ update_current_test <- function() {
     "call_count"
   ) <- .current_test$call_count
   names(.counters$tests)[[.current_test$index]] <- .current_test$key
+}
+
+# Whether `files`, normalized with `normalize_path()`, are in a package
+# installed in the temporary library, such as the tests that
+# `tools::testInstalledPackage()` runs from `<lib>/<pkg>/<pkg>-tests` or those
+# that `testthat::test_package()` runs from `<lib>/<pkg>/tests`. Other files
+# under the library aren't tests run by covr: `R CMD check` uses `<pkg>.Rcheck`
+# as the library and runs the tests from `<pkg>.Rcheck/tests`, so all of covr's
+# own tests would be taken as the test.
+in_installed_tests <- function(files) {
+  lib <- sub("/?$", "/", normalize_path(.libPaths()[[1]]))
+  # a file name is NA for code parsed with `srcfilecopy(NA, ...)`
+  in_lib <- startsWith(files, lib) %in% TRUE
+  pkg <- sub("/.*", "", substring(files[in_lib], nchar(lib) + 1L))
+  in_lib[in_lib] <- file.exists(paste0(lib, pkg, "/DESCRIPTION"))
+  in_lib
 }
 
 # Build key for the current test
@@ -622,14 +647,12 @@ in_caller_body <- function(n, call) {
 is_covr_count_call <- function(expr) {
   if (
     identical(expr[[1]], as.symbol(".Call")) ||
-      identical(expr[[1]], quote(base::.Call))
+      identical(expr[[1]], quote(base::.Call)) ||
+      (!is.null(the$count_call) && identical(expr[[1]], the$count_call))
   ) {
     return(
       length(expr) > 1L &&
-        identical(
-          expr[[2]],
-          call(":::", as.symbol("covr"), as.symbol("covr_count"))
-        )
+        identical(expr[[2]], count_routine())
     )
   }
   # Constructed by hand like in `trace_calls()`, to avoid a NOTE from R CMD

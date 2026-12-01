@@ -132,14 +132,8 @@ file_coverage <- function(
     on.exit(stop_compiled_coverage(state), add = TRUE)
   }
 
+  local_anonymous_scope()
   trace_environment(env)
-  on.exit(
-    {
-      reset_traces()
-      clear_counters()
-    },
-    add = TRUE
-  )
 
   coverage <- collect_coverage(
     lapply(test_files, runner, env = env)
